@@ -225,7 +225,7 @@ function renderLogin(role) {
       <button class="google-btn" id="gLogin">${GOOGLE_SVG} Google 계정으로 로그인</button>
       <p class="small muted" style="margin:14px 0 0">${teacher
         ? '로그인하면 세션(반)을 만들고 학생을 추가할 수 있어요.'
-        : '로그인한 뒤 선생님께 받은 <b>6자리 접속 코드</b>를 한 번만 입력하면 돼요. 다음부터는 로그인만 하면 바로 보여요.'}</p>
+        : '로그인한 뒤 선생님께 받은 <b>학생 코드</b> 또는 <b>학부모 코드</b>를 한 번만 입력하면 돼요. 다음부터는 로그인만 하면 바로 보여요.'}</p>
     </div>
   </div></div>`;
   $app.querySelectorAll('[data-role]').forEach(b => b.onclick = () => { mode.set(b.dataset.role); renderLogin(b.dataset.role); });
@@ -251,14 +251,22 @@ function projectDates(schedules, afterIso, count) {
   return out.slice(0, count);
 }
 
-function computeStats(st, lessons, schedules, payments, checks) {
+// 수업료 설정은 students/{s}/billing/info 에 따로 있어요 (학생에게는 안 보이게)
+const DEFAULT_BILLING = { pay_every: 8, pay_amount: 0, pay_timing: 'pre' };
+const billingOf = (b, st) => ({
+  pay_every: (b && b.pay_every) || (st && st.pay_every) || DEFAULT_BILLING.pay_every,
+  pay_amount: (b && b.pay_amount != null ? b.pay_amount : st && st.pay_amount) || 0,
+  pay_timing: ((b && b.pay_timing) || (st && st.pay_timing)) === 'post' ? 'post' : 'pre',
+});
+
+function computeStats(st, billing, lessons, schedules, payments, checks) {
   const t = todayIso();
   const past = lessons.filter(l => l.date >= st.start_date && l.date <= t).map(l => l.date).sort();
   const done = past.length;
-  const n = Math.max(1, Number(st.pay_every) || 1);
+  const n = Math.max(1, Number(billing.pay_every) || 1);
   // 오늘 수업이 아직 기록되지 않았다면 오늘도 예정 수업에 포함
   const after = past.length && past[past.length - 1] === t ? t : isoDate(addDays(parseDate(t), -1));
-  const future = projectDates(schedules, after, n * 3);
+  const future = projectDates(schedules, after, Math.max(n * 3, 5));
   const dates = past.concat(future);
   const paid = {};
   payments.forEach(p => { paid[p.cycle] = p; });
@@ -266,10 +274,10 @@ function computeStats(st, lessons, schedules, payments, checks) {
   const cycles = [];
   for (let k = 1; k <= maxCycle; k++) {
     const first = (k - 1) * n, last = k * n - 1;
-    const due = st.pay_timing === 'post' ? last : first;
+    const due = billing.pay_timing === 'post' ? last : first;
     cycles.push({
       cycle: k, from_lesson: first + 1, to_lesson: last + 1, due_lesson: due + 1,
-      due_date: dates[due] || null, amount: st.pay_amount, payment: paid[k] || null,
+      due_date: dates[due] || null, amount: billing.pay_amount, payment: paid[k] || null,
       status: paid[k] ? 'paid' : due < done ? 'overdue' : 'upcoming',
     });
   }
@@ -303,8 +311,10 @@ async function loadDashboard() {
     c.student_count = students.length;
     c.schedules.filter(s => s.weekday === wd).forEach(s => today.push({ class_id: c.id, class_name: c.name, ...s }));
     await Promise.all(students.map(async st => {
-      const [pays, meta] = await Promise.all([DB.list(`${sp(c.id, st.id)}/payments`), DB.get(`${sp(c.id, st.id)}/chat/meta`)]);
-      computeStats(st, lessons, c.schedules, pays, []).cycles.forEach(cy => {
+      const base = sp(c.id, st.id);
+      const [pays, meta, bill] = await Promise.all([
+        DB.list(`${base}/payments`), DB.get(`${base}/chat/meta`), DB.get(`${base}/billing/info`)]);
+      computeStats(st, billingOf(bill, st), lessons, c.schedules, pays, []).cycles.forEach(cy => {
         if (cy.status === 'overdue' || (cy.status === 'upcoming' && cy.due_date && cy.due_date <= soon))
           payments.push({ student_id: st.id, student_name: st.name, class_id: c.id, class_name: c.name, ...cy });
       });
@@ -328,11 +338,14 @@ async function loadClass(cid) {
   lessons.forEach(l => { l.checks = {}; });
   await Promise.all(students.map(async s => {
     const base = sp(cid, s.id);
-    const [checks, progress, pays, meta] = await Promise.all([
-      DB.list(`${base}/checks`), DB.list(`${base}/progress`), DB.list(`${base}/payments`), DB.get(`${base}/chat/meta`)]);
+    const [checks, progress, pays, meta, bill0, secret0] = await Promise.all([
+      DB.list(`${base}/checks`), DB.list(`${base}/progress`), DB.list(`${base}/payments`), DB.get(`${base}/chat/meta`),
+      DB.get(`${base}/billing/info`), DB.get(`${base}/secret/codes`)]);
+    const { bill, secret } = await migrateStudent(cid, s, bill0, secret0);
     checks.forEach(ch => { const l = lessons.find(x => x.id === ch.id); if (l) l.checks[s.id] = { rate: ch.rate }; });
     s.memo = (priv && priv.studentMemos && priv.studentMemos[s.id]) || '';
-    s.stats = computeStats(s, lessons, c.schedules, pays, checks);
+    Object.assign(s, bill, { code: secret.student, parent_code: secret.parent });
+    s.stats = computeStats(s, bill, lessons, c.schedules, pays, checks);
     s.progress = progress.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : byCreated(b, a)));
     s.unread = teacherUnread(meta);
     s.members = members.filter(m => m.studentId === s.id);
@@ -350,6 +363,38 @@ async function newCode() {
   }
 }
 
+// 학생 코드 + 학부모 코드를 새로 만들어 저장 (선생님만 볼 수 있는 secret/codes 와 조회용 codes/{코드})
+async function issueCodes(cid, sid) {
+  const student = await newCode();
+  let parent = await newCode();
+  while (parent === student) parent = await newCode();
+  await DB.set(`${sp(cid, sid)}/secret/codes`, { student, parent });
+  await DB.set(`codes/${student}`, { classId: cid, studentId: sid, role: 'student' });
+  await DB.set(`codes/${parent}`, { classId: cid, studentId: sid, role: 'parent' });
+  return { student, parent };
+}
+
+// 예전 버전 데이터(학생 문서에 코드·수업료가 있던 형태)를 새 구조로 옮김
+async function migrateStudent(cid, s, bill, secret) {
+  const base = sp(cid, s.id);
+  if (!bill) {
+    bill = billingOf(null, s);
+    await DB.set(`${base}/billing/info`, bill);
+  } else bill = billingOf(bill);
+  if (!secret) {
+    let parent = await newCode();
+    while (parent === s.code) parent = await newCode();
+    secret = { student: s.code || await newCode(), parent };
+    await DB.set(`${base}/secret/codes`, secret);
+    await DB.set(`codes/${secret.student}`, { classId: cid, studentId: s.id, role: 'student' });
+    await DB.set(`codes/${secret.parent}`, { classId: cid, studentId: s.id, role: 'parent' });
+  }
+  if (s.code || s.pay_amount != null || s.pay_every != null) {
+    await DB.update(base, { code: null, pay_every: null, pay_amount: null, pay_timing: null });
+  }
+  return { bill, secret };
+}
+
 async function delCollection(path) {
   const docs = await DB.list(path);
   await Promise.all(docs.map(d => DB.del(`${path}/${d.id}`)));
@@ -357,10 +402,13 @@ async function delCollection(path) {
 
 async function deleteStudentDeep(cid, s) {
   const base = sp(cid, s.id);
-  for (const sub of ['checks', 'progress', 'payments', 'messages', 'chat']) await delCollection(`${base}/${sub}`);
+  const secret = await DB.get(`${base}/secret/codes`);
+  const codes = [s.code, secret && secret.student, secret && secret.parent].filter(Boolean);
+  for (const sub of ['checks', 'progress', 'payments', 'billing', 'messages', 'chat']) await delCollection(`${base}/${sub}`);
   const members = await DB.list(`classes/${cid}/members`);
   await Promise.all(members.filter(m => m.studentId === s.id).map(m => DB.del(`classes/${cid}/members/${m.id}`)));
-  if (s.code) await DB.del(`codes/${s.code}`);
+  await Promise.all([...new Set(codes)].map(c => DB.del(`codes/${c}`)));
+  await delCollection(`${base}/secret`);
   await DB.del(base);
 }
 
@@ -514,13 +562,15 @@ const findS = (cls, id) => cls.students.find(s => s.id === id);
 // ---- 학생 탭
 function tStudents(el, cls) {
   el.innerHTML = `
-    <div class="row" style="margin-bottom:14px"><span class="muted small">학생·학부모는 구글 로그인 후 접속 코드를 한 번 입력하면 연결돼요. 코드를 눌러 복사하세요.</span>
+    <div class="row" style="margin-bottom:14px"><span class="muted small">학생에게는 학생 코드(질문 채팅 O · 수업료 X), 학부모에게는 학부모 코드(수업료 O · 채팅 X)를 알려주세요. 코드를 누르면 복사돼요.</span>
       <span class="spacer"></span><button class="btn primary" id="addStu">＋ 학생 추가</button></div>
     ${cls.students.length ? `<div class="cards">${cls.students.map(s => {
       const st = s.stats, nd = st.next_due;
       return `<div class="card">
-        <div class="row"><h3>${esc(s.name)}</h3><span class="spacer"></span>
-          <span class="code-chip" data-copy="${esc(s.code)}" title="눌러서 복사">${esc(s.code)}</span></div>
+        <div class="row"><h3>${esc(s.name)}</h3></div>
+        <div class="row small" style="margin:6px 0">
+          <span>🧑‍🎓 학생 코드</span><span class="code-chip" data-copy="${esc(s.code)}" title="눌러서 복사">${esc(s.code)}</span>
+          <span>👪 학부모 코드</span><span class="code-chip" data-copy="${esc(s.parent_code)}" title="눌러서 복사">${esc(s.parent_code)}</span></div>
         <div class="small muted">${fmtDate(s.start_date, true)} 시작 · ${st.pay_every}회마다 ${won(s.pay_amount)} (${s.pay_timing === 'post' ? '후불' : '선불'})</div>
         <div class="small" style="margin-top:4px">${s.members.length
           ? '🔗 연결됨: ' + s.members.map(m => `${esc(m.name || '')}(${senderName(m.role)})`).join(', ')
@@ -546,13 +596,12 @@ function tStudents(el, cls) {
   el.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => studentForm(cls, findS(cls, b.dataset.edit)));
   el.querySelectorAll('[data-regen]').forEach(b => b.onclick = act(async () => {
     const s = findS(cls, b.dataset.regen);
-    if (!confirm('새 코드를 만들면 기존 코드는 못 쓰게 되고, 지금 연결된 학생·학부모 계정도 연결이 끊겨요. 계속할까요?')) return;
-    const code = await newCode();
-    await DB.set(`codes/${code}`, { classId: cls.id, studentId: s.id });
-    await DB.update(sp(cls.id, s.id), { code });
-    if (s.code) await DB.del(`codes/${s.code}`);
+    if (!confirm('학생 코드와 학부모 코드를 모두 새로 만들어요. 기존 코드는 못 쓰게 되고, 지금 연결된 학생·학부모 계정도 연결이 끊겨요. 계속할까요?')) return;
+    const old = [s.code, s.parent_code].filter(Boolean);
+    const codes = await issueCodes(cls.id, s.id);
+    await Promise.all(old.map(c => DB.del(`codes/${c}`)));
     await Promise.all(s.members.map(m => DB.del(`classes/${cls.id}/members/${m.id}`)));
-    toast('새 코드: ' + code); router();
+    toast(`새 코드 · 학생 ${codes.student} / 학부모 ${codes.parent}`); router();
   }));
   el.querySelectorAll('[data-del]').forEach(b => b.onclick = act(async () => {
     const s = findS(cls, b.dataset.del);
@@ -577,26 +626,31 @@ function studentForm(cls, s) {
       <option value="post" ${edit && s.pay_timing === 'post' ? 'selected' : ''}>후불 · 주기 마지막 수업에 입금</option></select>`)}
     ${field('메모 (선생님만 보여요)', `<textarea name="memo" placeholder="학교, 연락처, 특이사항 등">${esc(edit ? s.memo : '')}</textarea>`)}
   `, async v => {
-    const data = {
-      name: need(v.name, '학생 이름'),
-      start_date: need(v.start_date, '시작일'),
+    const data = { name: need(v.name, '학생 이름'), start_date: need(v.start_date, '시작일') };
+    const bill = {
       pay_every: num(v.pay_every, '결제 주기', 1, 100),
       pay_amount: num(v.pay_amount, '결제 금액', 0),
       pay_timing: v.pay_timing === 'post' ? 'post' : 'pre',
     };
-    let sid = edit ? s.id : null, code = null;
+    let sid = edit ? s.id : null, codes = null;
     if (edit) await DB.update(sp(cls.id, s.id), data);
     else {
-      code = await newCode();
-      sid = await DB.add(`classes/${cls.id}/students`, { ...data, code, created: DB.now() });
-      await DB.set(`codes/${code}`, { classId: cls.id, studentId: sid });
+      sid = await DB.add(`classes/${cls.id}/students`, { ...data, created: DB.now() });
+      codes = await issueCodes(cls.id, sid);
     }
+    await DB.set(`${sp(cls.id, sid)}/billing/info`, bill);
     await DB.set(`classes/${cls.id}/private/info`, { studentMemos: { [sid]: v.memo || '' } }, true);
-    if (code) {
-      setTimeout(() => modal('학생을 추가했어요 🎉', `<p>아래 접속 코드를 학생·학부모에게 알려주세요.<br>
-        앱 주소로 들어와서 <b>학생 · 학부모</b> 탭 → 구글 로그인 → 코드 입력 순서예요.</p>
-        <p style="text-align:center;margin:18px 0"><span class="code-chip" style="font-size:24px">${esc(code)}</span></p>`,
-        async () => copyText(code), '코드 복사'), 50);
+    if (codes) {
+      setTimeout(() => modal('학생을 추가했어요 🎉', `<p>앱 주소와 함께 코드를 알려주세요.
+        <b>학생 · 학부모</b> 탭 → 구글 로그인 → 코드 입력 순서예요.</p>
+        <div class="stats" style="grid-template-columns:1fr 1fr">
+          <div class="stat" style="text-align:center"><span>🧑‍🎓 학생 코드 (질문 채팅)</span>
+            <b class="code-chip" data-copy="${esc(codes.student)}" style="font-size:20px;margin-top:6px">${esc(codes.student)}</b></div>
+          <div class="stat" style="text-align:center"><span>👪 학부모 코드 (수업료 안내)</span>
+            <b class="code-chip" data-copy="${esc(codes.parent)}" style="font-size:20px;margin-top:6px">${esc(codes.parent)}</b></div>
+        </div><p class="small muted">코드를 누르면 복사돼요. 학생 카드에서도 언제든 다시 볼 수 있어요.</p>`,
+        async () => {}, '확인'), 50);
+      setTimeout(() => document.querySelectorAll('.modal [data-copy]').forEach(b => b.onclick = () => copyText(b.dataset.copy)), 120);
     } else toast('저장했어요');
     router();
   });
@@ -876,7 +930,9 @@ function mountChat(box, cid, sid, myRole, lessons, myNav) {
 }
 
 // ------------------------------------------------------------ 학생 · 학부모 화면
-const S_TABS = [['home', '🏠', '홈'], ['lessons', '📝', '수업·숙제'], ['progress', '📈', '진도'], ['pay', '💰', '수업료'], ['chat', '💬', '질문하기']];
+// 학생: 수업료 X · 질문 채팅 O / 학부모: 수업료 O · 채팅 X
+const S_TABS_ALL = [['home', '🏠', '홈'], ['lessons', '📝', '수업·숙제'], ['progress', '📈', '진도'], ['pay', '💰', '수업료'], ['chat', '💬', '질문하기']];
+const tabsFor = role => S_TABS_ALL.filter(([k]) => role === 'parent' ? k !== 'chat' : k !== 'pay');
 
 async function renderStudent(parts, myNav) {
   const links = await DB.list(`users/${USER.uid}/links`);
@@ -898,6 +954,7 @@ async function renderStudent(parts, myNav) {
     throw e;
   }
   if (myNav !== navCounter) return;
+  const S_TABS = tabsFor(link.role);
   const tab = S_TABS.some(t => t[0] === parts[0]) ? parts[0] : 'home';
   const roleName = link.role === 'parent' ? '학부모' : '학생';
   $app.innerHTML = `
@@ -909,7 +966,7 @@ async function renderStudent(parts, myNav) {
       <a class="btn sm ghost" href="#/join" title="다른 학생 코드 추가">＋</a>
       <button class="btn sm ghost" id="logoutBtn">로그아웃</button></div>
     <div class="s-wrap" id="sMain"></div>
-    <nav class="bottom-nav"><div class="inner">${S_TABS.map(([k, ic, l]) => `<a class="${tab === k ? 'on' : ''}" href="#/${k}">
+    <nav class="bottom-nav"><div class="inner" style="grid-template-columns:repeat(${S_TABS.length},1fr)">${S_TABS.map(([k, ic, l]) => `<a class="${tab === k ? 'on' : ''}" href="#/${k}">
       <span class="ic">${ic}</span>${l}${k === 'chat' && o.unread && tab !== 'chat' ? '<span class="dot">N</span>' : ''}</a>`).join('')}</div></nav>`;
   $app.querySelector('#logoutBtn').onclick = act(logout);
   const ls = $app.querySelector('#linkSel');
@@ -922,9 +979,13 @@ async function loadStudentOverview(link) {
   const cid = link.classId, sid = link.studentId, base = sp(cid, sid);
   const [c, s] = await Promise.all([DB.get(`classes/${cid}`), DB.get(base)]);
   if (!c || !s) throw new Error('연결된 학생 정보를 찾을 수 없어요.');
-  const [lessons, checks, progress, pays, meta] = await Promise.all([
+  const parent = link.role === 'parent';
+  // 역할마다 볼 수 있는 데이터만 불러와요 (보안 규칙도 같은 기준으로 막아요)
+  const [lessons, checks, progress, pays, bill, meta] = await Promise.all([
     DB.list(`classes/${cid}/lessons`), DB.list(`${base}/checks`), DB.list(`${base}/progress`),
-    DB.list(`${base}/payments`), DB.get(`${base}/chat/meta`)]);
+    parent ? DB.list(`${base}/payments`) : [], parent ? DB.get(`${base}/billing/info`) : null,
+    parent ? null : DB.get(`${base}/chat/meta`)]);
+  const billing = billingOf(bill, s);
   const schedules = (c.schedules || []).slice().sort((a, b) => a.weekday - b.weekday || (a.start_time > b.start_time ? 1 : -1));
   const chk = {}; checks.forEach(x => { chk[x.id] = x; });
   const mine = lessons.filter(l => l.date >= s.start_date)
@@ -933,7 +994,7 @@ async function loadStudentOverview(link) {
   return {
     student: s, class: c, cid, teacher_name: c.teacherName || '', schedules, lessons: mine,
     progress: progress.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : byCreated(b, a))),
-    stats: computeStats(s, lessons, schedules, pays, checks), unread: memberUnread(meta),
+    billing, stats: computeStats(s, billing, lessons, schedules, pays, checks), unread: memberUnread(meta),
   };
 }
 
@@ -944,11 +1005,7 @@ function renderJoin(links) {
       <p>${esc(USER.displayName || '')}님, 선생님께 받은 접속 코드를 입력해 주세요</p></div>
     <form class="card" id="joinForm">
       ${field('접속 코드', input('code', '', 'text', 'class="code-input" maxlength="6" placeholder="ABC123" autocomplete="off" autocapitalize="characters" required'))}
-      <label class="field"><span>누구신가요?</span>
-        <div class="seg">
-          <label><input type="radio" name="role" value="student" checked>🧑‍🎓 학생</label>
-          <label><input type="radio" name="role" value="parent">👪 학부모</label>
-        </div></label>
+      <p class="small muted" style="margin:-4px 0 8px">학생은 <b>학생 코드</b>, 학부모님은 <b>학부모 코드</b>를 입력해 주세요.</p>
       <div class="err"></div>
       <button class="btn primary block">연결하기</button>
       <div class="row" style="margin-top:12px;justify-content:center">
@@ -969,7 +1026,7 @@ function renderJoin(links) {
       const code = (v.code || '').toUpperCase().replace(/\s/g, '');
       const ref = code.length === 6 ? await DB.get(`codes/${code}`) : null;
       if (!ref) throw new Error('접속 코드가 맞지 않아요. 선생님께 받은 코드를 확인해 주세요.');
-      const role = v.role === 'parent' ? 'parent' : 'student';
+      const role = ref.role === 'parent' ? 'parent' : 'student'; // 역할은 코드가 정해요
       await DB.set(`classes/${ref.classId}/members/${USER.uid}`, {
         uid: USER.uid, studentId: ref.studentId, role, code, name: USER.displayName || '', joined: DB.now(),
       });
@@ -1009,8 +1066,8 @@ function sHome(el, o, link) {
       ${lastHw ? `<div class="card"><div class="row"><b>✏️ 최근 숙제</b><span class="muted small">${fmtDate(lastHw.date)} 수업</span>
           <span class="spacer"></span>${lastHw.check ? rateBadge(lastHw.check.rate) : ''}</div>
         <div class="lesson-block"><div class="box hw pre">${esc(lastHw.homework)}</div></div>
-        <div style="margin-top:10px"><a class="btn sm" href="#/chat">💬 이 숙제 질문하기</a></div></div>` : ''}
-      ${nd ? `<a class="card" href="#/pay" style="display:block">
+        ${link.role === 'parent' ? '' : '<div style="margin-top:10px"><a class="btn sm" href="#/chat">💬 이 숙제 질문하기</a></div>'}</div>` : ''}
+      ${nd && link.role === 'parent' ? `<a class="card" href="#/pay" style="display:block">
         <div class="row"><b>💰 다음 수업료</b><span class="spacer"></span>${payBadge(nd.status)}</div>
         <div style="margin-top:6px"><b style="font-size:18px">${won(nd.amount)}</b>
           <span class="muted"> · ${nd.due_date ? fmtDate(nd.due_date) + ' (' + relDay(nd.due_date) + ')' : '일정 미정'}</span></div>
@@ -1043,7 +1100,7 @@ function sProgress(el, o) {
 }
 
 function sPay(el, o) {
-  const st = o.stats, s = o.student;
+  const st = o.stats, s = o.billing;
   el.innerHTML = `<div class="section-title">💰 수업료 안내</div>
     <div class="card" style="margin-bottom:12px">
       <div><b>${st.pay_every}회마다 ${won(s.pay_amount)}</b> <span class="badge accent">${s.pay_timing === 'post' ? '후불' : '선불'}</span></div>
@@ -1062,7 +1119,7 @@ function sPay(el, o) {
 
 function sChat(el, o, link, myNav) {
   el.innerHTML = `<div class="section-title">💬 ${esc(o.teacher_name)} 선생님께 질문하기</div>
-    <p class="small muted" style="margin-top:-6px">학생과 학부모 모두 같은 대화방을 함께 봐요.</p>
+    <p class="small muted" style="margin-top:-6px">선생님과 1:1로 대화해요. 숙제를 골라서 질문하면 선생님이 바로 알 수 있어요.</p>
     <div class="chat s-chat" id="chat"></div>`;
   mountChat(el.querySelector('#chat'), o.cid, o.student.id, link.role === 'parent' ? 'parent' : 'student', o.lessons, myNav);
 }
