@@ -1,4 +1,4 @@
-/* 과외노트 (GitHub Pages + Firebase 버전) */
+/* ClassFlow (GitHub Pages + Firebase 버전) */
 'use strict';
 
 const WD = ['월', '화', '수', '목', '금', '토', '일']; // 월=0 … 일=6
@@ -214,7 +214,7 @@ function renderLogin(role) {
   const teacher = role === 'teacher';
   $app.innerHTML = `
   <div class="login-wrap"><div class="login-box">
-    <div class="brand"><div class="logo">📒</div><h1>과외노트</h1>
+    <div class="brand"><div class="logo">📒</div><h1>ClassFlow</h1>
       <p>수업 일정 · 수업료 · 숙제 · 진도를 한눈에</p></div>
     <div class="role-tabs">
       <button data-role="teacher" class="${teacher ? 'on' : ''}">👩‍🏫 선생님</button>
@@ -432,7 +432,7 @@ async function renderTeacher(parts, myNav) {
 
   $app.innerHTML = `
   <div class="topbar">
-    <span class="title" onclick="go('#/')">📒 과외노트</span>
+    <span class="title" onclick="go('#/')">📒 ClassFlow</span>
     <span class="badge accent">선생님</span>
     <span class="spacer"></span>
     <span class="who">${esc(name)} 선생님</span>
@@ -958,7 +958,7 @@ async function renderStudent(parts, myNav) {
   const tab = S_TABS.some(t => t[0] === parts[0]) ? parts[0] : 'home';
   const roleName = link.role === 'parent' ? '학부모' : '학생';
   $app.innerHTML = `
-    <div class="topbar"><span class="title" onclick="go('#/')">📒 과외노트</span>
+    <div class="topbar"><span class="title" onclick="go('#/')">📒 ClassFlow</span>
       <span class="badge blue">${roleName}</span><span class="spacer"></span>
       ${links.length > 1 ? `<select class="link-switch" id="linkSel">${links.map(l =>
         `<option value="${l.id}" ${l.id === link.id ? 'selected' : ''}>${esc(l.studentName)} · ${esc(l.className)}</option>`).join('')}</select>`

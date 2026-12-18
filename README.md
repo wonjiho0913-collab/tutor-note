@@ -1,4 +1,4 @@
-# 📒 과외노트 (GitHub Pages + Firebase 버전)
+# 📒 ClassFlow (GitHub Pages + Firebase 버전)
 
 선생님과 학생·학부모가 수업 일정, 수업료 입금 일정, 수업 내용·숙제, 숙제 이행률, 진도, 질문 채팅을 함께 보는 웹앱이에요.
 서버 없이 **GitHub Pages**(화면)와 **Firebase**(구글 로그인 + 데이터 저장)로 24시간 무료로 돌아가요.
