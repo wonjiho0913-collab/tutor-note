@@ -148,6 +148,7 @@ async function makeFirebaseBackend(cfg) {
       }
     },
     signOut: () => A.signOut(auth),
+    token: () => auth.currentUser.getIdToken(),
   };
   return { DB: db, AUTH: au };
 }
@@ -404,7 +405,7 @@ async function deleteStudentDeep(cid, s) {
   const base = sp(cid, s.id);
   const secret = await DB.get(`${base}/secret/codes`);
   const codes = [s.code, secret && secret.student, secret && secret.parent].filter(Boolean);
-  for (const sub of ['checks', 'progress', 'payments', 'billing', 'messages', 'chat']) await delCollection(`${base}/${sub}`);
+  for (const sub of ['checks', 'progress', 'payments', 'billing', 'messages', 'chat', 'reports']) await delCollection(`${base}/${sub}`);
   const members = await DB.list(`classes/${cid}/members`);
   await Promise.all(members.filter(m => m.studentId === s.id).map(m => DB.del(`classes/${cid}/members/${m.id}`)));
   await Promise.all([...new Set(codes)].map(c => DB.del(`codes/${c}`)));
@@ -528,7 +529,7 @@ function renderDashboard(main, d, name) {
 
 const CLASS_TABS = [
   ['students', '👥 학생'], ['schedule', '📅 수업 일정'], ['lessons', '📝 수업·숙제'],
-  ['progress', '📈 진도'], ['pay', '💰 수업료'], ['chat', '💬 채팅'],
+  ['progress', '📈 진도'], ['reports', '📊 시험 분석'], ['pay', '💰 수업료'], ['chat', '💬 채팅'],
 ];
 
 function renderClass(main, cls, tab, sub, myNav) {
@@ -551,7 +552,7 @@ function renderClass(main, cls, tab, sub, myNav) {
     await deleteClassDeep(cls.id); go('#/');
   });
   const el = main.querySelector('#tab');
-  const views = { students: tStudents, schedule: tSchedule, lessons: tLessons, progress: tProgress, pay: tPay, chat: tChat };
+  const views = { students: tStudents, schedule: tSchedule, lessons: tLessons, progress: tProgress, reports: tReports, pay: tPay, chat: tChat };
   (views[tab] || tStudents)(el, cls, sub, myNav);
 }
 
@@ -605,7 +606,7 @@ function tStudents(el, cls) {
   }));
   el.querySelectorAll('[data-del]').forEach(b => b.onclick = act(async () => {
     const s = findS(cls, b.dataset.del);
-    if (!confirm(`${s.name} 학생과 진도·수업료·채팅 기록을 삭제할까요? 되돌릴 수 없어요.`)) return;
+    if (!confirm(`${s.name} 학생과 진도·시험 분석·수업료·채팅 기록을 삭제할까요? 되돌릴 수 없어요.`)) return;
     await deleteStudentDeep(cls.id, s);
     await DB.set(`classes/${cls.id}/private/info`, { studentMemos: { [s.id]: '' } }, true);
     router();
@@ -816,6 +817,239 @@ function progressForm(cls, sid) {
   });
 }
 
+// ---- 시험 분석 탭 (채점은 선생님이, 리포트 초안은 AI가)
+const REPORT_PARTS = [['summary', '📋 총평'], ['strengths', '👍 잘한 점'], ['weaknesses', '🔍 보완할 점'],
+  ['mistakes', '❌ 틀린 문항 분석'], ['plan', '🎯 앞으로의 학습']];
+const byExamDate = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : byCreated(b, a));
+const MAX_EXAM_FILES = 6, MAX_EXAM_CHARS = 6000000;
+
+const reportBody = r => REPORT_PARTS.filter(([k]) => r[k]).map(([k, label]) =>
+  `<div class="lesson-block"><h5>${label}</h5><div class="box pre">${esc(r[k])}</div></div>`).join('');
+
+async function tReports(el, cls, sub, myNav) {
+  if (!cls.students.length) { el.innerHTML = needStudents(cls); return; }
+  el.innerHTML = '<div class="empty">불러오는 중…</div>';
+  let all;
+  try {
+    all = (await Promise.all(cls.students.map(async s =>
+      (await DB.list(`${sp(cls.id, s.id)}/reports`)).map(r => ({ ...r, sid: s.id, sname: s.name }))))).flat().sort(byExamDate);
+  } catch (e) { console.error(e); el.innerHTML = `<div class="card empty">${esc(errMsg(e))}</div>`; return; }
+  if (myNav !== navCounter) return;
+  el.innerHTML = `
+    <div class="row" style="margin-bottom:14px"><span class="muted small">AI가 쓴 분석 리포트를 붙여넣으면 항목별로 나눠 저장해요. 확인하고 <b>공개</b>해야 학생·학부모에게 보여요.</span>
+      <span class="spacer"></span><button class="btn primary" id="addRep">＋ 시험 분석</button></div>
+    ${all.length ? `<div class="stack">${all.map(r => `<div class="card">
+      <div class="row"><h3>${esc(r.sname)}</h3><b>${esc(r.title)}</b>${r.score ? `<span class="badge accent">${esc(r.score)}</span>` : ''}
+        <span class="badge ${r.published ? 'ok' : 'warn'}">${r.published ? '공개됨' : '초안 · 나만 보여요'}</span>
+        <span class="spacer"></span><span class="small muted">${fmtDate(r.date, true)}</span></div>
+      ${!r.published && r.checks ? `<div class="lesson-block"><h5>⚠️ 공개 전에 확인해 주세요 (선생님만 보여요)</h5><div class="box hw pre">${esc(r.checks)}</div></div>` : ''}
+      ${reportBody(r)}
+      <div class="row" style="margin-top:12px">
+        <button class="btn sm ${r.published ? '' : 'primary'}" data-pub="${r.sid}|${r.id}">${r.published ? '공개 취소' : '학생·학부모에게 공개'}</button>
+        <button class="btn sm" data-edit="${r.sid}|${r.id}">수정</button><span class="spacer"></span>
+        <button class="btn sm danger" data-del="${r.sid}|${r.id}">삭제</button></div>
+    </div>`).join('')}</div>` : '<div class="card empty">아직 시험 분석이 없어요</div>'}`;
+  const find = key => { const [sid, id] = key.split('|'); return all.find(r => r.sid === sid && r.id === id); };
+  const path = r => `${sp(cls.id, r.sid)}/reports/${r.id}`;
+  el.querySelector('#addRep').onclick = () => (window.AI_REPORT_URL ? examForm : pasteForm)(cls);
+  el.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => reportForm(find(b.dataset.edit), path));
+  el.querySelectorAll('[data-pub]').forEach(b => b.onclick = act(async () => {
+    const r = find(b.dataset.pub);
+    if (!r.published && !confirm(`${r.sname} 학생과 학부모에게 이 리포트를 공개할까요?`)) return;
+    // 확인 사항(checks)은 선생님용이라 공개할 때 지워요
+    await DB.update(path(r), r.published ? { published: false } : { published: true, checks: '' });
+    toast(r.published ? '공개를 취소했어요' : '공개했어요'); router();
+  }));
+  el.querySelectorAll('[data-del]').forEach(b => b.onclick = act(async () => {
+    if (!confirm('이 시험 분석을 삭제할까요? 되돌릴 수 없어요.')) return;
+    await DB.del(path(find(b.dataset.del))); router();
+  }));
+}
+
+function reportForm(r, path) {
+  modal(`${r.sname} · 리포트 수정`, `
+    ${field('시험 이름', input('title', r.title, 'text', 'required'))}
+    ${field('점수', input('score', r.score))}
+    ${REPORT_PARTS.map(([k, label]) => field(label, `<textarea name="${k}" rows="5">${esc(r[k])}</textarea>`)).join('')}
+  `, async v => {
+    const data = { title: need(v.title, '시험 이름'), score: v.score || '' };
+    REPORT_PARTS.forEach(([k]) => { data[k] = v[k] || ''; });
+    await DB.update(path(r), data);
+    toast('저장했어요'); router();
+  });
+}
+
+// 무료 방식: 선생님이 쓰는 AI 채팅에 부탁할 문장을 복사하고, 받은 답을 붙여넣어요
+const PASTE_HEADS = [['summary', '총평', '시험 결과 총평 2~4문장'], ['strengths', '잘한 점', '단원이나 유형과 근거가 되는 문항 번호. 한 줄에 하나씩'],
+  ['weaknesses', '보완할 점', '보완할 단원이나 유형과 이유. 한 줄에 하나씩'], ['mistakes', '틀린 문항 분석', '"문항 번호: 단원 - 틀린 이유" 형식. 한 줄에 하나씩'],
+  ['plan', '앞으로의 학습', '구체적인 학습 방법 2~4가지. 한 줄에 하나씩'],
+  ['checks', '선생님 확인', '읽기 어려웠던 문항, 채점과 풀이가 어긋나 보이는 문항. 없으면 "없음"']];
+
+function buildPrompt(v, subject) {
+  const info = [['과목', subject], ['시험 이름', v.title], ['점수', v.score], ['틀린 문항 번호', v.wrong], ['선생님 메모', v.note]]
+    .filter(x => x[1]).map(([k, t]) => `${k}: ${t}`).join('\n');
+  return `함께 올린 사진은 과외 선생님인 제가 이미 채점한 학생의 시험지예요. 학생과 학부모가 읽을 분석 리포트를 한국어로 써 주세요.
+
+${info}
+
+- 채점과 점수는 제가 한 것을 그대로 따르고 다시 채점하지 마세요. 채점이 이상해 보이면 [선생님 확인]에만 적어 주세요.
+- 시험지에서 실제로 보이는 내용만 근거로 쓰고, 틀린 이유를 알 수 없으면 추측하지 말고 [선생님 확인]에 적어 주세요.
+- 이름, 학교 같은 개인정보는 쓰지 말고 "학생"이라고 불러 주세요.
+- 학부모도 이해할 수 있는 쉬운 존댓말로 쓰고, 못한 점은 나아지는 방법과 함께 써 주세요.
+- 인사말이나 맺음말 없이, 아래 제목을 대괄호까지 그대로 써서 이 순서로만 답해 주세요.
+
+${PASTE_HEADS.map(([, h, d]) => `[${h}]\n(${d})`).join('\n\n')}`;
+}
+
+// 붙여넣은 글을 제목별로 나눔. AI가 제목을 **굵게**나 ## 로 꾸며도 알아봐요
+function parseReport(text) {
+  const out = {}; let cur = null;
+  for (const raw of String(text).replace(/\r/g, '').split('\n')) {
+    const bare = raw.replace(/[\s#*[\]:：]/g, '');
+    const head = PASTE_HEADS.find(([, h]) => h.replace(/\s/g, '') === bare);
+    if (head) { cur = head[0]; out[cur] = out[cur] || ''; continue; }
+    if (cur) out[cur] += raw.replace(/\*\*/g, '').replace(/^\s*[-*•]\s+/, '') + '\n';
+  }
+  for (const k in out) out[k] = out[k].replace(/^\s*(-{3,}|```)\s*$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+  if (/^["'(]?없(음|어요|습니다)["')]?\.?$/.test(out.checks || '')) out.checks = '';
+  return PASTE_HEADS.some(([k]) => k !== 'checks' && out[k]) ? out : null;
+}
+
+function pasteForm(cls) {
+  // 휴대폰에서 AI 앱에 다녀오는 동안 화면이 새로고침돼도 적은 내용이 남게 잠깐 저장해요
+  const KEY = 'tn_exam_' + cls.id;
+  let d = {}; try { d = JSON.parse(sessionStorage.getItem(KEY)) || {}; } catch (e) { /* 저장된 내용 없음 */ }
+  modal('시험 분석', `
+    ${field('학생', `<select name="student_id">${cls.students.map(s =>
+      `<option value="${s.id}" ${s.id === d.student_id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>`)}
+    ${field('시험 이름', input('title', d.title || '', 'text', 'required maxlength="200" placeholder="예: 2학기 기말고사"'))}
+    <div class="grid2">
+      ${field('시험 날짜', input('date', d.date || todayIso(), 'date', 'required'))}
+      ${field('점수', input('score', d.score || '', 'text', 'maxlength="50" placeholder="예: 84점"'))}
+    </div>
+    ${field('틀린 문항 번호', input('wrong', d.wrong || '', 'text', 'maxlength="300" placeholder="예: 7, 12, 서술형 2"'))}
+    ${field('AI에게 알려줄 점 (선택)', `<textarea name="note" maxlength="1000" placeholder="예: 시간이 부족해서 뒤쪽 문제를 못 풀었어요">${esc(d.note || '')}</textarea>`)}
+    <p class="small" style="margin-bottom:6px"><b>1.</b> 아래 버튼으로 문장을 복사해요.</p>
+    <button type="button" class="btn block" id="copyPrompt">📋 AI에게 보낼 문장 복사</button>
+    <p class="small" style="margin:10px 0"><b>2.</b> 쓰고 있는 AI 채팅에 붙여넣고, 채점한 시험지 사진을 함께 보내요. <b>이름·학교는 가려 주세요.</b></p>
+    ${field('3. AI의 답을 전부 복사해서 여기에 붙여넣어요', `<textarea name="answer" rows="7" required placeholder="[총평]&#10;…">${esc(d.answer || '')}</textarea>`)}
+  `, async v => {
+    const data = { title: need(v.title, '시험 이름'), score: v.score || '', date: need(v.date, '날짜'), published: false, created: DB.now() };
+    const answer = need(v.answer, 'AI의 답'), parts = parseReport(answer);
+    [...REPORT_PARTS.map(p => p[0]), 'checks'].forEach(k => { data[k] = (parts && parts[k]) || ''; });
+    if (!parts) data.summary = answer; // 제목이 없으면 통째로 총평에 넣어요
+    await DB.add(`${sp(cls.id, v.student_id)}/reports`, data);
+    sessionStorage.removeItem(KEY);
+    toast(parts ? '초안을 저장했어요. 내용을 확인해 주세요.' : '제목을 찾지 못해 총평에 모두 넣었어요. 수정에서 나눠 주세요.');
+    router();
+  }, '초안 저장');
+  const btn = document.querySelector('#copyPrompt'), form = btn.closest('form');
+  const vals = () => Object.fromEntries(new FormData(form).entries());
+  form.addEventListener('input', () => sessionStorage.setItem(KEY, JSON.stringify(vals())));
+  btn.onclick = async () => {
+    const v = vals();
+    if (!v.title.trim()) { form.elements.title.focus(); return toast('시험 이름을 먼저 적어 주세요.'); }
+    const t = buildPrompt(v, cls.subject);
+    try { await navigator.clipboard.writeText(t); toast('복사했어요. AI 채팅에 붙여넣어 주세요.'); }
+    catch (e) { prompt('아래 문장을 복사해 주세요', t); }
+  };
+}
+
+// 자동 방식: AI_REPORT_URL을 채웠을 때만 써요 (README 3번)
+function examForm(cls) {
+  modal('시험 분석', `
+    ${field('학생', `<select name="student_id">${cls.students.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select>`)}
+    ${field('시험 이름', input('title', '', 'text', 'required maxlength="200" placeholder="예: 2학기 기말고사"'))}
+    <div class="grid2">
+      ${field('시험 날짜', input('date', todayIso(), 'date', 'required'))}
+      ${field('점수', input('score', '', 'text', 'maxlength="50" placeholder="예: 84점"'))}
+    </div>
+    ${field('틀린 문항 번호 (적으면 더 정확해요)', input('wrong', '', 'text', 'maxlength="300" placeholder="예: 7, 12, 서술형 2"'))}
+    ${field(`채점한 시험지 (사진 또는 PDF, 최대 ${MAX_EXAM_FILES}개)`, '<input type="file" name="files" accept="image/*,application/pdf" multiple required>')}
+    ${field('AI에게 알려줄 점 (선택)', '<textarea name="note" maxlength="1000" placeholder="예: 시간이 부족해서 뒤쪽 문제를 못 풀었어요"></textarea>')}
+    <p class="small muted">시험지는 외부 AI(Claude)로 보내져요. <b>이름·학교가 보이면 가리고</b> 찍어 주세요. ClassFlow에는 시험지 파일이 저장되지 않아요.</p>
+    <p class="small" id="examStatus" role="status"></p>
+  `, async v => {
+    const box = document.querySelector('#examStatus'), hash = location.hash;
+    const say = t => { box.textContent = t; };
+    try {
+      say('시험지를 준비하는 중…');
+      const files = await readExamFiles([...box.closest('form').querySelector('[type=file]').files]);
+      say('AI가 분석하는 중이에요. 1~2분쯤 걸릴 수 있어요. 이 화면을 닫지 마세요.');
+      const meta = { title: need(v.title, '시험 이름'), score: v.score || '' };
+      const out = await requestReport({ ...meta, subject: cls.subject || '', wrong: v.wrong || '', note: v.note || '', files });
+      const data = { ...meta, date: need(v.date, '날짜'), published: false, created: DB.now(), checks: String(out.checks || '') };
+      REPORT_PARTS.forEach(([k]) => { data[k] = String(out[k] || ''); });
+      await DB.add(`${sp(cls.id, v.student_id)}/reports`, data);
+      toast('초안을 만들었어요. 내용을 확인해 주세요.');
+      if (location.hash === hash) router();
+    } finally { say(''); }
+  }, '분석 시작');
+}
+
+// 사진은 글씨가 보일 만큼만 줄이고, PDF는 그대로 보내요
+async function readExamFiles(list) {
+  if (!list.length) throw new Error('시험지를 골라 주세요.');
+  if (list.length > MAX_EXAM_FILES) throw new Error(`시험지는 최대 ${MAX_EXAM_FILES}개까지 올릴 수 있어요.`);
+  const b64 = blob => new Promise((ok, no) => {
+    const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = () => no(r.error); r.readAsDataURL(blob);
+  });
+  const out = [];
+  for (const f of list) {
+    if (f.type === 'application/pdf') { out.push({ type: f.type, data: await b64(f) }); continue; }
+    let img;
+    try { img = await createImageBitmap(f); }
+    catch (e) { throw new Error(`'${f.name}' 파일을 열 수 없어요. JPG나 PNG 사진으로 올려 주세요.`); }
+    const k = Math.min(1, 2000 / Math.max(img.width, img.height));
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k);
+    const g = cv.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height);
+    g.drawImage(img, 0, 0, cv.width, cv.height);
+    out.push({ type: 'image/jpeg', data: await b64(await new Promise(ok => cv.toBlob(ok, 'image/jpeg', 0.8))) });
+  }
+  if (out.reduce((n, f) => n + f.data.length, 0) > MAX_EXAM_CHARS) throw new Error('파일이 너무 커요. 장수를 줄이거나 PDF 대신 사진으로 올려 주세요.');
+  return out;
+}
+
+async function requestReport(body) {
+  if (AUTH.mockReport) return AUTH.mockReport(body);
+  let res;
+  try {
+    res = await fetch(window.AI_REPORT_URL, {
+      method: 'POST', body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + await AUTH.token() },
+    });
+  } catch (e) { console.error(e); throw new Error('AI 서버에 연결하지 못했어요. 인터넷과 AI 서버 주소를 확인해 주세요.'); }
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `AI 서버 오류 (${res.status})`);
+  return readReportStream(res.body);
+}
+
+// AI의 답은 조각조각 와요. 모두 모은 뒤 정상적으로 끝났을 때만 써요.
+async function readReportStream(stream) {
+  const reader = stream.getReader(), dec = new TextDecoder();
+  let buf = '', out = '', stop = null;
+  for (;;) {
+    const { done, value } = await reader.read();
+    buf += done ? dec.decode() : dec.decode(value, { stream: true });
+    const lines = buf.split('\n');
+    buf = done ? '' : lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const ev = JSON.parse(line.slice(5));
+      if (ev.type === 'error') throw new Error('AI 분석이 중간에 끊겼어요. 다시 시도해 주세요.');
+      if (ev.type === 'content_block_start' && ev.content_block.type === 'fallback') out = ''; // 다른 모델이 이어받으면 처음부터
+      if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') out += ev.delta.text;
+      if (ev.type === 'message_delta' && ev.delta.stop_reason) stop = ev.delta.stop_reason;
+    }
+    if (done) break;
+  }
+  if (stop === 'refusal') throw new Error('AI가 이 시험지는 분석할 수 없다고 했어요. 다른 사진으로 시도해 주세요.');
+  if (stop === 'max_tokens') throw new Error('시험지가 너무 길어요. 나눠서 올려 주세요.');
+  if (stop !== 'end_turn') throw new Error('AI 분석이 끝까지 되지 않았어요. 다시 시도해 주세요.');
+  try { return JSON.parse(out); } catch (e) { throw new Error('AI 답변을 읽지 못했어요. 다시 시도해 주세요.'); }
+}
+
 // ---- 수업료 탭
 function tPay(el, cls) {
   el.innerHTML = `${needStudents(cls)}<div class="stack">${cls.students.map(s => {
@@ -931,7 +1165,7 @@ function mountChat(box, cid, sid, myRole, lessons, myNav) {
 
 // ------------------------------------------------------------ 학생 · 학부모 화면
 // 학생: 수업료 X · 질문 채팅 O / 학부모: 수업료 O · 채팅 X
-const S_TABS_ALL = [['home', '🏠', '홈'], ['lessons', '📝', '수업·숙제'], ['progress', '📈', '진도'], ['pay', '💰', '수업료'], ['chat', '💬', '질문하기']];
+const S_TABS_ALL = [['home', '🏠', '홈'], ['lessons', '📝', '수업·숙제'], ['progress', '📈', '진도'], ['reports', '📊', '시험'], ['pay', '💰', '수업료'], ['chat', '💬', '질문하기']];
 const tabsFor = role => S_TABS_ALL.filter(([k]) => role === 'parent' ? k !== 'chat' : k !== 'pay');
 
 async function renderStudent(parts, myNav) {
@@ -972,7 +1206,7 @@ async function renderStudent(parts, myNav) {
   const ls = $app.querySelector('#linkSel');
   if (ls) ls.onchange = () => { localStorage.setItem('tn_link', ls.value); go('#/home'); };
   const el = $app.querySelector('#sMain');
-  ({ home: sHome, lessons: sLessons, progress: sProgress, pay: sPay, chat: sChat })[tab](el, o, link, myNav);
+  ({ home: sHome, lessons: sLessons, progress: sProgress, reports: sReports, pay: sPay, chat: sChat })[tab](el, o, link, myNav);
 }
 
 async function loadStudentOverview(link) {
@@ -981,10 +1215,11 @@ async function loadStudentOverview(link) {
   if (!c || !s) throw new Error('연결된 학생 정보를 찾을 수 없어요.');
   const parent = link.role === 'parent';
   // 역할마다 볼 수 있는 데이터만 불러와요 (보안 규칙도 같은 기준으로 막아요)
-  const [lessons, checks, progress, pays, bill, meta] = await Promise.all([
+  const [lessons, checks, progress, pays, bill, meta, reports] = await Promise.all([
     DB.list(`classes/${cid}/lessons`), DB.list(`${base}/checks`), DB.list(`${base}/progress`),
     parent ? DB.list(`${base}/payments`) : [], parent ? DB.get(`${base}/billing/info`) : null,
-    parent ? null : DB.get(`${base}/chat/meta`)]);
+    parent ? null : DB.get(`${base}/chat/meta`),
+    DB.list(`${base}/reports`, { where: ['published', '==', true] }).catch(e => { console.error(e); return []; })]);
   const billing = billingOf(bill, s);
   const schedules = (c.schedules || []).slice().sort((a, b) => a.weekday - b.weekday || (a.start_time > b.start_time ? 1 : -1));
   const chk = {}; checks.forEach(x => { chk[x.id] = x; });
@@ -994,7 +1229,7 @@ async function loadStudentOverview(link) {
   return {
     student: s, class: c, cid, teacher_name: c.teacherName || '', schedules, lessons: mine,
     progress: progress.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : byCreated(b, a))),
-    billing, stats: computeStats(s, billing, lessons, schedules, pays, checks), unread: memberUnread(meta),
+    reports: reports.sort(byExamDate), billing, stats: computeStats(s, billing, lessons, schedules, pays, checks), unread: memberUnread(meta),
   };
 }
 
@@ -1097,6 +1332,16 @@ function sProgress(el, o) {
       <div class="small muted">${fmtDate(p.date, true)}</div>
       ${p.memo ? `<div class="small pre" style="margin-top:4px">${esc(p.memo)}</div>` : ''}</div>`).join('')}</div>`
       : '<div class="card empty">아직 진도 기록이 없어요</div>'}`;
+}
+
+function sReports(el, o) {
+  el.innerHTML = `<div class="section-title">📊 시험 분석</div>
+    ${o.reports.length ? `<div class="stack">${o.reports.map(r => `<div class="card">
+      <div class="row"><b>${esc(r.title)}</b>${r.score ? `<span class="badge accent">${esc(r.score)}</span>` : ''}
+        <span class="spacer"></span><span class="small muted">${fmtDate(r.date)}</span></div>
+      ${reportBody(r)}</div>`).join('')}</div>
+      <p class="small muted">AI의 도움을 받아 선생님이 확인한 리포트예요.</p>`
+      : '<div class="card empty">아직 시험 분석이 없어요</div>'}`;
 }
 
 function sPay(el, o) {

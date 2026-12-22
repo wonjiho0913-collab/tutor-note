@@ -63,5 +63,12 @@ window.makeMockBackend = function () {
     },
     async signOut() { localStorage.removeItem('tn_mock_user'); authCb(null); },
   };
+  // 가짜 AI: 실제 AI를 부르지 않고 예시 리포트를 돌려줘요
+  AUTH.mockReport = async b => ({
+    summary: `(연습용 예시) ${b.title} 분석이에요. 파일 ${b.files.length}개를 받았어요.`,
+    strengths: '기본 계산이 정확해요. (1~6번)', weaknesses: '문장을 식으로 바꾸는 연습이 필요해요.',
+    mistakes: `${b.wrong || '7'}: 일차방정식 활용 - 단위를 바꾸지 않았어요.`,
+    plan: '활용 문제를 하루 3개씩 풀어요.\n틀린 문제는 식 세우기부터 다시 써요.', checks: '9번 풀이는 글씨가 흐려서 읽지 못했어요.',
+  });
   return { DB, AUTH };
 };

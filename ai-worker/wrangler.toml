@@ -1,0 +1,10 @@
+# ClassFlow AI 중간 서버 (Cloudflare Workers)
+# 비밀 값(ANTHROPIC_API_KEY, ALLOWED_EMAILS)은 여기 쓰지 말고 Cloudflare 설정 화면의 Secret에만 넣어요.
+name = "classflow-ai"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+keep_vars = true
+
+# 한국에서 접속하면 AI를 쓸 수 없는 지역(홍콩 등)에서 실행될 수 있어서 실행 위치를 정해 둬요.
+[placement]
+region = "aws:us-east-1"

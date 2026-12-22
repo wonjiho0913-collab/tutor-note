@@ -73,6 +73,12 @@ service cloud.firestore {
           allow write: if isTeacher(c);
         }
 
+        // 시험 분석: 선생님은 모두, 학생·학부모는 공개된 것만 읽기
+        match /reports/{id} {
+          allow read: if isTeacher(c) || (isStudentOf(c, s) && resource.data.published == true);
+          allow write: if isTeacher(c);
+        }
+
         // 수업료 설정 / 입금 기록: 선생님 + 학부모만
         match /billing/{id} {
           allow read: if isTeacher(c) || isRoleOf(c, s, 'parent');

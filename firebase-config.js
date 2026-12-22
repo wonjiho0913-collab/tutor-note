@@ -8,3 +8,6 @@ window.FIREBASE_CONFIG = {
   messagingSenderId: "408992518857",
   appId: "1:408992518857:web:d4e216c5b66fe8a02df318"
 };
+
+// 시험 분석 AI 중간 서버 주소 (README 3번 참고). 비워 두면 무료 복사·붙여넣기 방식으로 동작해요.
+window.AI_REPORT_URL = '';
